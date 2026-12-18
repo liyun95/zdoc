@@ -1,0 +1,261 @@
+name: Rebuild Guides Shadow 50258316164 in isolation
+on:
+  push:
+    branches: ['ci/rebuild-shadow-50258316164']
+permissions: {}
+jobs:
+  validate:
+    if: github.repository == 'liyun95/zdoc'
+    runs-on: ubuntu-latest
+    timeout-minutes: 115
+    steps:
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - uses: pnpm/action-setup@v5
+        with:
+          version: 10.33.0
+      - name: Build both sites on local bare fixture with Git publishing disabled
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          M=e31e991b4bddb1a973401d0c367eb30aea34e1a4
+          V=0419d41b2236ca6701c648f9f8e9c9decd51c995
+          U=dc129173d8aee91353dc9f2a60a90135c603ebe1
+          git init -q --bare verification.git
+          git -C verification.git fetch -q --no-tags https://github.com/zilliztech/zdoc.git "$M" "$V"
+          git init -q upstream
+          git -C upstream fetch -q --no-tags https://github.com/milvus-io/milvus-docs.git "$U"
+          git -C upstream switch -q --detach "$U"
+          git -C upstream update-ref refs/heads/v3.0.x "$U"
+          git -C upstream update-ref refs/remotes/origin/v3.0.x "$U"
+          test "$(git -C upstream rev-parse HEAD)" = "$U"
+          test -z "$(git -C upstream remote)"
+          test -z "$(git -C verification.git remote)"
+          mkdir check
+          cd check
+          export GIT_ALLOW_PROTOCOL=file GIT_NO_LAZY_FETCH=1 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+
+          git init --bare --quiet fixture.git
+          git init --quiet testrepo
+          echo "$PWD/../verification.git/objects" > fixture.git/objects/info/alternates
+          echo "$PWD/fixture.git/objects" > testrepo/.git/objects/info/alternates
+          git -C fixture.git update-ref refs/heads/master "$M"
+          git -C fixture.git update-ref refs/heads/dev "$V"
+          test -z "$(git -C fixture.git remote)"
+          git -C testrepo remote add origin "$PWD/fixture.git"
+          git -C testrepo update-ref refs/remotes/origin/dev "$V"
+          git -C testrepo update-ref refs/remotes/origin/master "$M"
+          git -C testrepo switch -q --detach "$M"
+          git -C testrepo merge-base --is-ancestor "$M" "$V"
+          printf 'master=%s\ndev=%s\nupstream=%s\n' "$M" "$V" "$U" > pins
+          cat > preview.cjs <<'DOCEND'
+          function validation(site) {
+            const dir = 'tmp/guides-validation'
+            const log = `${dir}/${site}.log`
+            return [
+              'pnpm check:localization-input-inventory',
+              `node scripts/validate-generated-sidebars.js --site ${site}`,
+              ...(site === 'en' ? [
+                'pnpm docs-tooling validate-revision-inventory --site en',
+                'node --test scripts/docs-workflow/replay-cloud-pages.test.js',
+              ] : []),
+              `mkdir -p ${dir} && pnpm build:${site} 2>&1 | tee ${log}`,
+              `pnpm docs-tooling check-broken-links --site ${site} --log ${log} --output ${dir}/${site}.md`,
+              `mkdir -p "$RUNNER_TEMP/guides-checks" && cp ${dir}/${site}.json "$RUNNER_TEMP/guides-checks/"`,
+            ]
+          }
+
+          'use strict'
+          const {execFileSync}=require('node:child_process')
+          const fs=require('node:fs'), path=require('node:path')
+          const {createRequire}=require('node:module')
+          const assert=require('node:assert/strict')
+          const cwd=process.cwd(), D=__dirname
+          const req=createRequire(path.join(cwd,'package.json'))
+          const git=(...args)=>execFileSync('git',args,{encoding:'utf8'}).trim()
+          const remote=path.join(D,'fixture.git')
+          assert.equal(git('remote','get-url','--push','origin'),remote)
+          assert.equal(git('remote','get-url','origin'),remote)
+          assert.equal(git('--git-dir='+remote,'remote'),'')
+          assert.equal(process.env.GIT_ALLOW_PROTOCOL,'file')
+          const master=git('rev-parse','HEAD'), dev=git('rev-parse','origin/dev')
+          const {syncedBaseline}=req('./scripts/docs-workflow/master-tooling-sync-guides')
+          assert.equal(syncedBaseline({DEV_SHA:process.env.PRE,CANDIDATE_SHA:process.env.SYNC},{master_sha:master,head_sha:master},git),dev)
+          const pub=req('./scripts/docs-workflow/pure-git-guides-publish')
+          const options={
+            production:true,dryRun:true,now:()=>new Date('2026-12-18T08:56:21.736Z'),repositoryRoot:cwd,dependencyRoot:cwd,runnerTemp:D,
+            expectedDevSha:dev,masterSha:master,remote:'origin',targetBranch:'dev',maxAttempts:1,
+            environment:{...process.env,RUNNER_TEMP:D},runId:process.env.TEST_ID,
+            enImageBaseUrl:'https://zdoc-images.s3.us-west-2.amazonaws.com',
+            zhImageBaseUrl:'https://zdoc-images.oss-cn-hangzhou.aliyuncs.com',
+            milvusRepo:path.join(D,'../upstream'),
+            siteValidationCommands:{en:validation('en'),'zh-CN':validation('zh-CN')},
+            dependencies:{pushCandidate:()=>{throw new Error('No push allowed during dry run')}}
+          }
+          ;(async()=>{
+           for(const [site,commands] of Object.entries(options.siteValidationCommands)){
+             fs.mkdirSync(path.join(D,'proof',site),{recursive:true})
+             const prefix='mkdir -p "$RUNNER_TEMP/proof/'+site+'" && test -e apps/docs/node_modules/jiti && git rev-parse HEAD > "$RUNNER_TEMP/proof/'+site+'/sha"'
+             const extra=site==='en'?['pnpm docs-tooling validate-reference --site en']:[]
+             const cmds=[prefix,...extra,...commands,'node "$RUNNER_TEMP/capture.cjs" '+site]
+             options.siteValidationCommands[site]=cmds.map((cmd,i)=>{
+               const dir='"$RUNNER_TEMP/proof/'+site+'/"'
+               return 'echo '+i+' >> "$RUNNER_TEMP/proof/'+site+'/steps" && ( '+cmd+' ) 2>&1 | tee '+dir+i+'.log'
+             })
+           }
+           fs.writeFileSync(path.join(D,'commands.json'),JSON.stringify(options.siteValidationCommands))
+           const result=await pub.publishPureGitGuides(options)
+           const report={...result,sites:undefined,validation:options.siteValidationCommands}
+           fs.writeFileSync(path.join(D,'result.json'),JSON.stringify(report,null,2))
+           console.log(result.status,result.failure,result.commitShas)
+           assert.equal(git('--git-dir='+remote,'rev-parse','dev'),dev)
+           assert.equal(result.status,'dry_run')
+           assert.equal(result.remoteState,'known')
+           assert.equal(result.commitShas.length,2)
+           for (const site of ['en','zh-CN']){
+             const output=JSON.parse(fs.readFileSync(path.join(D,'proof',site,'summary.json'),'utf8'))
+             assert.equal(output.head,result.resultSha)
+             console.log('Built',output)
+           }
+           fs.writeFileSync(path.join(D,'validated-tip'),result.resultSha+'\n')
+           fs.writeFileSync(path.join(D,'diff.tsv'),git('diff','--no-renames','--name-status',dev,result.resultSha)+'\n')
+          })().catch(e=>{console.error(e);process.exitCode=1})
+          DOCEND
+          cat > audit.py <<'DOCEND'
+          import sys,os,json,hashlib,subprocess
+          from pathlib import Path
+          from collections import Counter
+          os.environ.update(GIT_NO_LAZY_FETCH="1",GIT_ALLOW_PROTOCOL='file')
+          D=Path(sys.argv[1]).resolve() if len(sys.argv)>1 else Path(__file__).resolve().parent
+          repo=D/'testrepo'
+          def git(*args):return subprocess.check_output(['git','-C',repo,*args])
+          pins=dict(l.split('=') for l in (D/'pins').read_text().splitlines() if '=' in l)
+          sha=sys.argv[2] if len(sys.argv)>2 else (D/'validated-tip').read_text().strip()
+          base=pins['dev'];master=pins['master']
+          assert git('rev-parse',sha+'~2').decode().strip()==base
+          def files(rev):
+           return {r.split(b'\t')[1].decode():r.split()[2].decode() for r in git('ls-tree','-rz',rev).split(b'\0') if r}
+          a,b=files(base),files(sha)
+          proc=subprocess.Popen(['git','-C',repo,'cat-file','--batch'],stdin=subprocess.PIPE,stdout=subprocess.PIPE)
+          def get(oid):
+           proc.stdin.write(oid.encode()+b'\n');proc.stdin.flush()
+           name,t,size=proc.stdout.readline().split()
+           assert t==b'blob' and name.decode()==oid
+           data=proc.stdout.read(int(size));assert proc.stdout.read(1)==b'\n'
+           return data
+          r={'master':master,'dev':base,'tip':sha,'groups':{},'sites':{}}
+          for site,groups in [('en',['shared-pages','cloud-pages']),('zh-CN',['localized-pages'])]:
+           outputs=[]
+           for group in groups:
+            prefix=f'generated/{site}/manifests/{group}/guides/'
+            records=[p for p in b if p.startswith(prefix) and p.endswith('.json') and p[len(prefix):] not in ['_publication.json','active.json']]
+            invalid=[]; noOutputs=[]; n=0
+            for p in records:
+             doc=json.loads(get(b[p])); items=doc.get('outputs',[])
+             if not items and isinstance(doc.get('output'),dict):items=[doc['output']]
+             if not items: noOutputs.append(p)
+             for out in items:
+              dest=out['path'];outputs.append(dest); n+=1
+              if dest not in b or hashlib.sha256(get(b[dest])).hexdigest()!=out['sha256']:invalid.append(dest)
+            r['groups'][f'{site}/{group}']=dict(records=len(records),outputs=n,noOutputs=noOutputs,hashMismatch=invalid)
+           paths={p for p in a if p.startswith((f'content/{site}/guides/',f'content/{site}/byoc/')) and p.endswith(('.md','.mdx'))}
+           extras=paths-set(outputs)
+           changes=sorted(p for p in (set(a)|set(b)) if p.startswith('content/'+site+'/') and a.get(p)!=b.get(p))
+           sidebars=sorted(p for p in (set(a)|set(b)) if p.startswith('generated/'+site+'/sidebars/') and a.get(p)!=b.get(p))
+           r['sites'][site]=dict(unique=len(set(outputs)),duplicates=[k for k,v in Counter(outputs).items() if v>1],baseline=len(paths),notInOutputs=sorted(extras),new=sorted(set(outputs)-paths),changes=changes,sidebars=sidebars)
+          proc.stdin.close();assert proc.wait()==0
+          print(json.dumps(r,indent=2,ensure_ascii=False))
+          DOCEND
+          cat > capture.cjs <<'DOCEND'
+          const fs=require("node:fs"), path=require("node:path"), assert=require("node:assert/strict")
+          const {execFileSync}=require("node:child_process")
+          const site=process.argv[2]
+          const D=process.env.RUNNER_TEMP
+          const dest=path.join(D,"proof",site)
+          fs.mkdirSync(dest,{recursive:true})
+          const dir=path.join("build",site)
+          const prov=JSON.parse(fs.readFileSync(path.join(dir,'build-provenance.json'),'utf8'))
+          const files=fs.readdirSync(dir,{recursive:true}).filter(p=>p.endsWith(".html"))
+          const output={site,head:execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim(),html:files.length,routes:prov.routes?.length}
+          fs.copyFileSync(path.join(dir,'build-provenance.json'),path.join(dest,'build-provenance.json'))
+          assert(files.length>0)
+          if(site==='en'){
+           const file=path.join(dir,'ja-JP/docs/home.html')
+           assert(fs.statSync(file).size>0)
+           fs.copyFileSync(file,path.join(dest,'ja-home.html'))
+           output.ja=files.filter(f=>f.startsWith('ja-JP/')).length
+           output.en=files.length-output.ja
+          } else {
+           const tools=prov.routeInventories?.tools??[], reached=prov.routeInventories?.toolsSidebarReachable??[]
+           assert.deepEqual(tools,reached)
+           assert(!(prov.routes??[]).some(r=>r==='/docs-agents'||r.startsWith('/docs-agents/')))
+           output.tools=tools.length
+          }
+          for(const f of ['docs/home.html','docs/snapshots.html','docs/bm25-function.html']){
+           const file=path.join(dir,f)
+           if(fs.existsSync(file))fs.copyFileSync(file,path.join(dest,path.basename(f)))
+          }
+          fs.writeFileSync(path.join(dest,'summary.json'),JSON.stringify(output,null,2)+'\n')
+          console.log(output)
+          DOCEND
+
+          cd testrepo
+          node -v; pnpm -v
+          pnpm install --frozen-lockfile > ../prepare.log
+          test -e apps/docs/node_modules/jiti
+          test -z "$(git status --porcelain --untracked-files=no)"
+          test "$(git rev-parse HEAD)" = "$M"
+          env -i PATH="$PATH" HOME="$HOME" CI=true GIT_ALLOW_PROTOCOL=file GIT_NO_LAZY_FETCH=1 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 DOCUSAURUS_NO_PERSISTENT_CACHE=1 DOCUSAURUS_SSG_WORKER_THREAD_COUNT=2 TEST_ID=50258316164 PRE="$V" GUIDES_PUBLISH_MODE=shadow GUIDES_TOC_SOURCE=git node ../preview.cjs > ../preview.log 2>&1 || { tail -c 900 ../preview.log;exit 1; }
+          tip=$(cat ../validated-tip)
+          test "$(git rev-parse "$tip~2")" = "$V"
+          test "$(git -C ../fixture.git rev-parse dev)" = "$V"
+          git diff --raw --no-abbrev --no-renames "$V" "$tip" -- > ../rebuild.diff
+          git rev-parse "$tip^{tree}" > ../tree
+          cd ..
+          python3 audit.py > audit.json
+          python3 - <<'VERIFY'
+          import json
+          from pathlib import Path
+          r=json.load(open('audit.json'))
+          for v in r['groups'].values():assert not v['noOutputs'] and not v['hashMismatch']
+          assert all(not v['duplicates'] and not v['sidebars'] and not v['new'] for v in r['sites'].values())
+          assert not r['sites']['zh-CN']['changes']
+          assert sorted(p.split('/')[-1] for p in r['sites']['en']['changes'])==['release-notes-2602.md','release-notes-2610.md']
+          blobs=set()
+          for row in Path('rebuild.diff').read_text().splitlines():
+           info,p=row.split('\t')
+           assert info.split()[-1] in ('A','M')
+           assert p.startswith(('generated/en/manifests/cloud-pages/guides/','generated/en/manifests/shared-pages/guides/','generated/zh-CN/manifests/localized-pages/guides/')) or p in r['sites']['en']['changes']+['generated/guides-publish-state.json','packages/docs-tooling/src/lark/meta/snapshots/guides-uat-last-success.json']
+           blobs.add(info.split()[3])
+          Path('objects.list').write_text('\n'.join(sorted(blobs))+'\n')
+          print(len(blobs),'tracked blobs')
+          VERIFY
+          git -C testrepo pack-objects --stdout < objects.list > changes.pack
+          test -s guides-checks/en.json
+          test -s guides-checks/zh-CN.json
+          test ! -e publication.json
+      - name: Preserve build and link reports
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: rebuilt-50258316164
+          retention-days: 5
+          if-no-files-found: warn
+          path: |
+            check/pins
+            check/changes.pack
+            check/tree
+            check/rebuild.diff
+            check/result.json
+            check/diff.tsv
+            check/audit.json
+            check/prepare.log
+            check/guides-checks/*.json
+            check/proof/*/summary.json
+            check/proof/*/*.log
+            check/proof/*/direct/*.json
+            check/proof/*/sha
+            check/proof/*/steps
