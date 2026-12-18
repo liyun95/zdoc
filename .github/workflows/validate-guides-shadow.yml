@@ -84,6 +84,11 @@ jobs:
           const master=git('rev-parse','HEAD'), dev=git('rev-parse','origin/dev')
           const {syncedBaseline}=req('./scripts/docs-workflow/master-tooling-sync-guides')
           assert.equal(syncedBaseline({DEV_SHA:process.env.PRE,CANDIDATE_SHA:process.env.SYNC},{master_sha:master,head_sha:master},git),dev)
+          const toc=req('./scripts/docs-workflow/guides-toc-control-plane')
+          const synth=toc.synthesizeFetchInputs
+          assert.equal(typeof synth,'function')
+          // Restore the verified timestamp of the original English TOC snapshot in the replay.
+          toc.synthesizeFetchInputs=options=>synth(options.site==='en'?{...options,generatedAt:'2026-12-18T08:43:15.462Z'}:options)
           const pub=req('./scripts/docs-workflow/pure-git-guides-publish')
           const options={
             production:true,dryRun:true,now:()=>new Date('2026-12-18T08:56:21.736Z'),repositoryRoot:cwd,dependencyRoot:cwd,runnerTemp:D,
