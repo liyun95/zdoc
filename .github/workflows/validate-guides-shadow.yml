@@ -150,6 +150,7 @@ jobs:
           }
           ;(async()=>{
            for(const [site,commands] of Object.entries(options.siteValidationCommands)){
+             fs.mkdirSync(path.join(D,'proof',site),{recursive:true})
              const prefix='mkdir -p "$RUNNER_TEMP/proof/'+site+'" && test -e apps/docs/node_modules/jiti && git rev-parse HEAD > "$RUNNER_TEMP/proof/'+site+'/sha"'
              const extra=site==='en'?['pnpm docs-tooling validate-reference --site en']:[]
              const cmds=[prefix,...extra,...commands,'node "$RUNNER_TEMP/capture.cjs" '+site]
@@ -158,6 +159,7 @@ jobs:
                return 'echo '+i+' >> "$RUNNER_TEMP/proof/'+site+'/steps" && ( '+cmd+' ) 2>&1 | tee '+dir+i+'.log'
              })
            }
+           fs.writeFileSync(path.join(D,'commands.json'),JSON.stringify(options.siteValidationCommands))
            const result=await pub.publishPureGitGuides(options)
            const report={...result,sites:undefined,validation:options.siteValidationCommands}
            fs.writeFileSync(path.join(D,'result.json'),JSON.stringify(report,null,2))
@@ -257,7 +259,32 @@ jobs:
           tail -8 prepare.log
           source ./pins
           cd testrepo
-          env -i PATH="$PATH" HOME="$HOME" CI=true GIT_ALLOW_PROTOCOL=file GIT_NO_LAZY_FETCH=1 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 DOCUSAURUS_NO_PERSISTENT_CACHE=1 DOCUSAURUS_SSG_WORKER_THREAD_COUNT=2 TEST_ID="$GITHUB_RUN_ID" PRE="$pre" SYNC="$candidate" node ../preview.cjs > ../preview.log 2>&1 || { tail -c 2500 ../preview.log; exit 1; }
+          if ! env -i PATH="$PATH" HOME="$HOME" CI=true GIT_ALLOW_PROTOCOL=file GIT_NO_LAZY_FETCH=1 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 DOCUSAURUS_NO_PERSISTENT_CACHE=1 DOCUSAURUS_SSG_WORKER_THREAD_COUNT=2 TEST_ID="$GITHUB_RUN_ID" PRE="$pre" SYNC="$candidate" node ../preview.cjs > ../preview.log 2>&1; then
+            tail -c 2500 ../preview.log
+            # Preserve diagnostics on the same candidate. Never retry the publisher.
+            if test -s ../proof/en/sha; then
+              tip=$(cat ../proof/en/sha)
+              test "$(git rev-parse "$tip~2")" = "$dev"
+              git switch -q --detach "$tip"
+              echo "$tip" > ../validated-tip
+              git diff --no-renames --name-status "$dev" "$tip" > ../diff.tsv
+              python3 ../audit.py > ../audit.json
+              cat ../audit.json
+              for site in en zh-CN; do
+                if ! test -s "../proof/$site/summary.json"; then
+                  export ZDOC_SITE="$site" DOCUSAURUS_NO_PERSISTENT_CACHE=1 DOCUSAURUS_SSG_WORKER_THREAD_COUNT=2
+                  mkdir -p "../proof/$site/direct"
+                  if pnpm "build:$site" > "../proof/$site/direct-build.log" 2>&1; then
+                    RUNNER_TEMP="$PWD/.." node ../capture.cjs "$site"
+                    pnpm docs-tooling check-broken-links --site "$site" --log "../proof/$site/direct-build.log" --output "../proof/$site/direct/links.md" || true
+                  else
+                    tail -c 1800 "../proof/$site/direct-build.log"
+                  fi
+                fi
+              done
+            fi
+            exit 1
+          fi
           cd ..
           tail -c 850 preview.log
           python3 audit.py > audit.json
@@ -276,7 +303,7 @@ jobs:
           VERIFY
       - name: Preserve build and link reports
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: guides-2440
           retention-days: 5
@@ -290,5 +317,6 @@ jobs:
             check/guides-checks/*.json
             check/proof/*/summary.json
             check/proof/*/*.log
+            check/proof/*/direct/*.json
             check/proof/*/sha
             check/proof/*/steps
